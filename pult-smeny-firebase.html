@@ -139,10 +139,9 @@
 
   ul.list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
   .row{display:flex;align-items:center;gap:12px;padding:10px 8px;border-radius:10px;min-width:0}
-  .row.tap{cursor:pointer;transition:background .12s}
-  .row.tap:hover{background:var(--surface-2)}
-  .row.tap::after{content:"›";color:var(--fg-faint);font-size:20px;line-height:1;flex:none;margin-left:2px}
   .row:hover{background:var(--surface-2)}
+  .row.tap{cursor:pointer}
+  .row.tap::after{content:"›";color:var(--fg-faint);font-size:20px;line-height:1;flex:none;margin-left:2px}
   .row .ava{width:34px;height:34px;font-size:13px}
   .row .who{min-width:0;flex:1}
   .row .who .nm{font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -391,14 +390,24 @@
     add:function(data){ return fs.collection(name).add(data).then(function(ref){ return {id:ref.id}; }); }
   }; }
 
+  var authHint="";
+  function setHint(h){ authHint=h||""; if(renderHook) try{ renderHook(); }catch(e){} }
+  function isInApp(){ var ua=(navigator.userAgent||"");
+    return /FBAN|FBAV|Instagram|Telegram|Line\/|WhatsApp|VKClient|VKAndroidApp|OKApp|TikTok|musical_ly|Snapchat|Pinterest|MicroMessenger|DuckDuckGo/i.test(ua)
+      || /;\s*wv\)/.test(ua); }
   function signIn(){
+    setHint("");
+    // Во встроенных браузерах (Telegram, Instagram и т.п.) Google-вход запрещён самим Google.
+    if(isInApp()){ setHint("inapp"); return; }
     var p=new firebase.auth.GoogleAuthProvider();
     try{ p.setCustomParameters({hd:DOMAIN, prompt:"select_account"}); }catch(e){}
+    // Только всплывающее окно. signInWithRedirect на iOS Safari ломается из-за
+    // partitioning/ITP (переход на firebaseapp.com теряет состояние -> "missing initial state").
     auth.signInWithPopup(p).catch(function(e){
-      var c=e&&e.code||"";
-      if(c==="auth/popup-blocked"||c==="auth/cancelled-popup-request"||c==="auth/popup-closed-by-user"||c==="auth/operation-not-supported-in-this-environment"){
-        try{ auth.signInWithRedirect(p); }catch(e2){ console.warn(e2); }
-      } else { console.warn("signIn",e); }
+      var c=(e&&e.code)||"";
+      if(c==="auth/popup-closed-by-user"||c==="auth/cancelled-popup-request"){ setHint(""); return; }
+      if(c==="auth/popup-blocked"){ setHint("blocked"); return; }
+      setHint("failed"); console.warn("signIn",e);
     });
   }
   function signOut(){ try{ auth.signOut(); }catch(e){} }
@@ -424,6 +433,8 @@
     onAuth:function(cb){ authCbs.push(cb); if(authReady) try{ cb(curUid); }catch(e){} },
     isAdmin:function(){ return curAdmin; },
     domainRejected:function(){ return domainRejected; },
+    authHint:function(){ return authHint; },
+    inApp:isInApp,
     setRenderHook:function(fn){ renderHook=fn; },
     signIn:signIn, signOut:signOut, seedSchedule:seedSchedule
   };
@@ -506,10 +517,10 @@
   var sheet=null;       // state модалки обмена
   var dayModal=null;    // дата открытой карточки дня (модалка)
   var hoursModal=null;  // дата открытого окна «часы за день» (из «Ваши часы»)
-  var superModal=null;  // uid участника — панель супервайзера (смены сотрудника)
-  var superForm=null;   // {uid,name,mode:'close'|'edit',origStart,startMs,endMs,secs}
   var confirmModal=null;// {title,message,yes,onYes} — окно подтверждения
   var editModal=null;   // sid редактируемой смены (только для старших)
+  var superModal=null;  // uid участника — панель супервайзера (смены сотрудника)
+  var superForm=null;   // {uid,name,mode:'close'|'edit',origStart,startMs,endMs,secs}
   var amAdmin=false;    // текущий пользователь — старший смены
   var calFilter="";     // "" = вся команда, иначе userId
   var calView={y:new Date().getFullYear(), m:new Date().getMonth()}; // просматриваемый месяц календаря
@@ -582,11 +593,22 @@
   function toggleTheme(){ var nx=effectiveDark()?"light":"dark"; try{ localStorage.setItem("ps-theme",nx); }catch(e){} applyTheme(nx); updateThemeBtn(); }
 
   // ---------- derived data ----------
+  // Роль смены зашита в id документа (..._S3). Если смена ещё числится за ролью (imp:Sn),
+  // но роль уже кем-то привязана (в другом месяце) — считаем смену его. Это чинит обмены
+  // и «мои смены» для месяцев, подгруженных после привязки, без переписывания базы.
+  function slotOf(docId){ var m=/_(S\d+)$/.exec(docId||""); return m? m[1] : null; }
+  function slotOwners(){ var o={}; Object.keys(schedule).forEach(function(k){ var u=schedule[k].userId;
+    if(u && u.slice(0,4)!=="imp:"){ var sl=slotOf(k); if(sl && !o[sl]) o[sl]=u; } }); return o; }
+  function ownerUid(docId){ var s=schedule[docId]; if(!s) return null; var u=s.userId||null;
+    if(u && u.slice(0,4)!=="imp:") return u;
+    var sl=(u && u.slice(0,4)==="imp:")? u.slice(4) : slotOf(docId);
+    if(sl){ var o=slotOwners()[sl]; if(o) return o; }
+    return u; }
   function teamIds(){ var s={}; Object.keys(roster).forEach(function(i){s[i]=1;}); Object.keys(sessions).forEach(function(i){s[i]=1;});
-    Object.keys(schedule).forEach(function(k){ if(schedule[k].userId) s[schedule[k].userId]=1; }); if(myId) s[myId]=1; return Object.keys(s); }
-  function myShifts(){ return Object.keys(schedule).map(function(k){return schedule[k];}).filter(function(s){return s.userId===myId;})
+    Object.keys(schedule).forEach(function(k){ var ou=ownerUid(k); if(ou) s[ou]=1; }); if(myId) s[myId]=1; return Object.keys(s); }
+  function myShifts(){ return Object.keys(schedule).filter(function(k){return ownerUid(k)===myId;}).map(function(k){return schedule[k];})
       .sort(function(a,b){ return (a.date+a.start).localeCompare(b.date+b.start); }); }
-  function shiftsOf(uid){ return Object.keys(schedule).map(function(k){return schedule[k];}).filter(function(s){return s.userId===uid;})
+  function shiftsOf(uid){ return Object.keys(schedule).filter(function(k){return ownerUid(k)===uid;}).map(function(k){return schedule[k];})
       .sort(function(a,b){ return (a.date+a.start).localeCompare(b.date+b.start); }); }
   function importedSlots(){ var m={}; Object.keys(schedule).forEach(function(k){ var s=schedule[k];
       if(s.userId&&s.userId.slice(0,4)==="imp:"&&!m[s.userId]) m[s.userId]={uid:s.userId,name:s.name||s.userId}; });
@@ -602,12 +624,12 @@
   function toMin(t){ if(!t)return 0; var p=String(t).split(":"); return (+p[0])*60+(+p[1]||0); }
   function shiftHours(s){ if(!s||!s.start||!s.end)return 0; var span=((toMin(s.end)-toMin(s.start))+1440)%1440; if(span===0)span=1440; var h=span/60-1; return Math.max(0,h); } // минус час обед
   function mondayOf(d){ var x=new Date(d.getFullYear(),d.getMonth(),d.getDate()); var wd=(x.getDay()+6)%7; x.setDate(x.getDate()-wd); return x; }
-  function shiftOnFor(uid,key){ for(var k in schedule){ var s=schedule[k]; if(s.userId===uid&&s.date===key) return s; } return null; }
+  function shiftOnFor(uid,key){ for(var k in schedule){ var s=schedule[k]; if(s.date===key&&ownerUid(k)===uid) return s; } return null; }
   function userName(P,uid){ if(P[uid]&&P[uid].name) return P[uid].name; var sd=null; for(var k in schedule){ if(schedule[k].userId===uid){ sd=schedule[k]; break; } } if(sd&&sd.name) return sd.name; return uid===myId?"Вы":"Коллега"; }
   function knownUsers(P){ var ids=teamIds(), seen={}, arr=[]; ids.forEach(function(id){ if(seen[id])return; seen[id]=1; arr.push({uid:id,name:userName(P,id)}); });
     arr.sort(function(a,b){ if(a.uid===myId)return -1; if(b.uid===myId)return 1; return a.name.localeCompare(b.name); }); return arr; }
   function monthMap(y,m,filterUid){ var map={}; Object.keys(schedule).forEach(function(k){ var s=schedule[k]; if(!s.date)return; var d=parseKey(s.date);
-    if(d.getFullYear()!==y||d.getMonth()!==m)return; if(filterUid&&s.userId!==filterUid)return; (map[s.date]=map[s.date]||[]).push(k); }); return map; }
+    if(d.getFullYear()!==y||d.getMonth()!==m)return; if(filterUid&&ownerUid(k)!==filterUid)return; (map[s.date]=map[s.date]||[]).push(k); }); return map; }
 
   // ---------- profiles ----------
   var seq=0;
@@ -615,7 +637,10 @@
     var uniq={}; ids=ids.filter(function(i){ if(!i||uniq[i])return false; uniq[i]=1; return true;});
     if(user&&ids.length){ user.profiles(ids).then(function(p){ if(my===seq) paint(p||{}); }); } else { paint({}); } }
   function nameFor(p,id){ var x=p[id]; if(x&&x.name) return x.name; return id===myId?"Вы":"Коллега"; }
-  function ownerName(s,P){ if(!s) return "Коллега"; if(s.userId===myId) return nameFor(P,myId); if(s.name) return s.name; return nameFor(P,s.userId); }
+  function ownerName(s,P,docId){ if(!s) return "Коллега"; var ou=docId?ownerUid(docId):s.userId;
+    if(ou===myId) return nameFor(P,myId);
+    if(ou && ou.slice(0,4)!=="imp:" && P[ou] && P[ou].name) return P[ou].name;
+    if(s.name) return s.name; return nameFor(P,ou); }
 
   // ---------- paint ----------
   function paint(P){
@@ -633,7 +658,7 @@
     if(confirmModal) paintConfirm(); else if(editModal) paintEditSheet(P); else if(dayModal) paintDaySheet(P); else if(hoursModal) paintHoursSheet(P); else if(superForm) paintSuperForm(P); else if(superModal) paintSuperSheet(P); else if(sheet) paintSheet(P);
   }
 
-  function askConfirm(title,message,yesLabel,onYes){ sheet=null; dayModal=null; hoursModal=null;
+  function askConfirm(title,message,yesLabel,onYes){ sheet=null; dayModal=null; hoursModal=null; superModal=null; superForm=null;
     confirmModal={title:title,message:message,yes:yesLabel||"Да",onYes:onYes};
     document.getElementById("scrim").hidden=false; render(); }
   function paintConfirm(){ var host=document.getElementById("sheet"); clear(host);
@@ -655,10 +680,32 @@
     ]));
     if(!db){ box.append(elx("div",{class:"note-info",style:"margin-top:16px"},[ico("info"),txt("Нет связи с базой. Обновите страницу.")])); return; }
     if(!myId){
-      if(window.__FB && window.__FB.domainRejected && window.__FB.domainRejected()){
+      var FB=window.__FB||{};
+      var rejected=!!(FB.domainRejected && FB.domainRejected());
+      var inApp=!!(FB.inApp && FB.inApp());
+      var hint=(FB.authHint && FB.authHint())||"";
+      if(rejected){
         box.append(elx("div",{class:"note-info",style:"margin-top:16px;border-color:var(--danger);color:var(--danger)"},[ico("info"),txt("Вход только с рабочего аккаунта @bbsoft.bet. Выберите рабочую почту.")]));
-      } else {
-        box.append(elx("div",{class:"note-info",style:"margin-top:16px"},[ico("info"),txt("Войдите рабочим Google-аккаунтом @bbsoft.bet, чтобы отмечать смену, вести часы и меняться сменами.")]));
+        box.append(elx("div",{class:"actions"},[ btn("Войти через Google","primary",function(){ window.__FB.signIn(); },"users") ]));
+        return;
+      }
+      if(inApp || hint==="inapp"){
+        box.append(elx("div",{class:"note-info",style:"margin-top:16px;border-color:var(--danger);color:var(--danger)"},[ico("info"),
+          txt("Похоже, ссылка открыта внутри приложения (Telegram, Instagram и т.п.). Google-вход здесь не работает — так устроена защита Google.")]));
+        box.append(elx("div",{class:"note-info",style:"margin-top:8px"},[ico("info"),
+          txt("Откройте ссылку в Safari или Chrome: нажмите «⋯» или значок «Поделиться» → «Открыть в Safari». Или скопируйте ссылку и вставьте в браузер.")]));
+        box.append(elx("div",{class:"actions"},[ btn("Скопировать ссылку","ghost",function(){
+          try{ if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(location.href).then(function(){ toast("Ссылка скопирована"); },function(){ toast("Скопируйте ссылку из адресной строки"); }); } else { toast("Скопируйте ссылку из адресной строки"); } }catch(e){ toast("Скопируйте ссылку из адресной строки"); }
+        }) ]));
+        return;
+      }
+      box.append(elx("div",{class:"note-info",style:"margin-top:16px"},[ico("info"),txt("Войдите рабочим Google-аккаунтом @bbsoft.bet, чтобы отмечать смену, вести часы и меняться сменами.")]));
+      if(hint==="blocked"){
+        box.append(elx("div",{class:"note-info",style:"margin-top:8px;border-color:var(--danger);color:var(--danger)"},[ico("info"),
+          txt("Окно входа заблокировал браузер. Разрешите всплывающие окна для этого сайта и нажмите кнопку ещё раз (или откройте в Chrome).")]));
+      } else if(hint==="failed"){
+        box.append(elx("div",{class:"note-info",style:"margin-top:8px;border-color:var(--danger);color:var(--danger)"},[ico("info"),
+          txt("Не удалось открыть вход. Попробуйте ещё раз или откройте приложение в Safari / Chrome.")]));
       }
       box.append(elx("div",{class:"actions"},[ btn("Войти через Google","primary",function(){ window.__FB.signIn(); },"users") ]));
       return;
@@ -1001,7 +1048,7 @@
       cell.append(elx("div",{class:"dn"},[ txt(String(day)) ]));
       var dots=elx("div",{class:"dots"}); var shown=0;
       list.forEach(function(sid){ if(shown>=6)return; var s=schedule[sid]; var kk=kindOf(s.start);
-        dots.append(elx("div",{class:"cdot "+kk+(s.userId===myId?" mine":"")})); shown++; });
+        dots.append(elx("div",{class:"cdot "+kk+(ownerUid(sid)===myId?" mine":"")})); shown++; });
       if(list.length>6) dots.append(elx("div",{class:"more",text:"+"+(list.length-6)}));
       cell.append(dots);
       grid.append(cell);
@@ -1024,8 +1071,8 @@
     if(!all.length){ host.append(elx("div",{class:"empty"},[txt("Смен на этот день нет.")])); }
     else {
       var focusUid = calFilter || myId;                       // чей день в центре внимания
-      var mineList = all.filter(function(sid){ return schedule[sid].userId===focusUid; });
-      var others   = all.filter(function(sid){ return schedule[sid].userId!==focusUid; });
+      var mineList = all.filter(function(sid){ return ownerUid(sid)===focusUid; });
+      var others   = all.filter(function(sid){ return ownerUid(sid)!==focusUid; });
       var myKinds  = {}; mineList.forEach(function(sid){ myKinds[kindOf(schedule[sid].start)]=1; });
 
       function rowFor(sid,tag){
@@ -1061,7 +1108,7 @@
   }
 
   // окно редактирования смены (старший)
-  function openEdit(sid){ if(!amAdmin){ toast("Только для старшего смены"); return; } sheet=null; dayModal=null; confirmModal=null; hoursModal=null;
+  function openEdit(sid){ if(!amAdmin){ toast("Только для старшего смены"); return; } sheet=null; dayModal=null; confirmModal=null; hoursModal=null; superModal=null; superForm=null;
     editModal=sid; document.getElementById("scrim").hidden=false; render(); }
   function paintEditSheet(P){
     var host=document.getElementById("sheet"); clear(host);
@@ -1101,7 +1148,7 @@
       .catch(function(e){ writing=false; render(); toast(e&&e.code==="permission-denied"?"Нет прав старшего":"Не удалось удалить"); }); }
 
   function shiftChip(sid,P,tag){
-    var s=schedule[sid]; var mine=s.userId===myId; var nm=ownerName(s,P); var k=kindOf(s.start);
+    var s=schedule[sid]; var mine=ownerUid(sid)===myId; var nm=ownerName(s,P,sid); var k=kindOf(s.start);
     var who=elx("div",{class:"s-who"}); var nmEl=elx("div",{class:"nm"}); nmEl.append(txt(nm));
     if(mine) nmEl.append(elx("span",{class:"you",text:"вы"}));
     else if(tag) nmEl.append(elx("span",{class:"you together",text:tag}));
@@ -1122,8 +1169,17 @@
     f.addEventListener("submit",function(e){ e.preventDefault();
       var date=f.querySelector("#af-date").value; var st=f.querySelector("#af-start").value; var en=f.querySelector("#af-end").value;
       if(!date||!st||!en){ toast("Заполните дату и время"); return; }
-      addShift(date,st,en);
+      var whoEl=f.querySelector("#af-who"); var forUid=(amAdmin&&whoEl)? whoEl.value : myId;
+      addShift(date,st,en,forUid);
     });
+    if(amAdmin){
+      var who=elx("select",{class:"se",id:"af-who"});
+      who.append(elx("option",{value:myId,text:"Себе ("+userName(P,myId)+")"}));
+      teamIds().filter(function(i){return i!==myId && i.slice(0,4)!=="imp:";}).forEach(function(i){ who.append(elx("option",{value:i,text:userName(P,i)})); });
+      var soA=slotOwners();
+      importedSlots().filter(function(it){ return !soA[it.uid.slice(4)]; }).forEach(function(it){ who.append(elx("option",{value:it.uid,text:it.name+" (роль из графика)"})); });
+      f.append(elx("div",{},[ elx("label",{class:"fl",for:"af-who",text:"Кому смена"}), who ]));
+    }
     f.append(elx("div",{},[ elx("label",{class:"fl",for:"af-date",text:"Дата"}), elx("input",{class:"ti",type:"date",id:"af-date",value:addFor}) ]));
     f.append(elx("div",{class:"fr"},[
       elx("div",{},[ elx("label",{class:"fl",for:"af-start",text:"Начало"}), elx("input",{class:"ti",type:"time",id:"af-start",value:"09:00",step:"300"}) ]),
@@ -1213,7 +1269,7 @@
   }
 
   // ---------- Модалки ----------
-  function openDay(key){ sheet=null; hoursModal=null; confirmModal=null; editModal=null; dayModal=key; document.getElementById("scrim").hidden=false; render(); }
+  function openDay(key){ sheet=null; hoursModal=null; confirmModal=null; editModal=null; superModal=null; superForm=null; dayModal=key; document.getElementById("scrim").hidden=false; render(); }
   function openHours(key){ sheet=null; dayModal=null; confirmModal=null; editModal=null; hoursModal=key; document.getElementById("scrim").hidden=false; render(); }
   function shiftsForDay(key){
     var out=[];
@@ -1265,8 +1321,8 @@
   function openSheet(pivotId){ var p=schedule[pivotId]; if(!p) return;
     if(!myId){ toast("Войдите, чтобы предлагать обмен"); return; }
     dayModal=null;
-    var pd=parseKey(p.date);
-    sheet={pivotId:pivotId, targetId: p.userId===myId? null : p.userId, otherShiftId:"", noSwap:false, pickMonth:{y:pd.getFullYear(),m:pd.getMonth()}};
+    var pd=parseKey(p.date); var pOwner=ownerUid(pivotId);
+    sheet={pivotId:pivotId, targetId: pOwner===myId? null : pOwner, otherShiftId:"", noSwap:false, pickMonth:{y:pd.getFullYear(),m:pd.getMonth()}};
     document.getElementById("scrim").hidden=false; render();
   }
   function closeModal(){ sheet=null; dayModal=null; confirmModal=null; editModal=null; hoursModal=null; superModal=null; superForm=null; document.getElementById("scrim").hidden=true; render(); }
@@ -1275,19 +1331,20 @@
   function paintSheet(P){
     var host=document.getElementById("sheet"); clear(host);
     var pivot=schedule[sheet.pivotId]; if(!pivot){ closeModal(); return; }
-    var pivotMine=pivot.userId===myId;
+    var pivotMine=ownerUid(sheet.pivotId)===myId;
     host.append(elx("h3",{text: pivotMine?"Предложить обмен своей смены":"Обмен по смене коллеги"}));
 
     var dt=parseKey(pivot.date); var pk=kindOf(pivot.start);
     host.append(elx("div",{class:"pivot"},[
-      elx("div",{class:"nm"},[ txt(pivotMine?"Ваша смена":("Смена "+ownerName(pivot,P))) ]),
+      elx("div",{class:"nm"},[ txt(pivotMine?"Ваша смена":("Смена "+ownerName(pivot,P,sheet.pivotId))) ]),
       elx("div",{style:"color:var(--fg-muted);font-size:13px;margin-top:3px;font-family:var(--mono);display:flex;align-items:center;gap:6px"},[
         ico(pk==="night"?"moon":"sun","ic",{}), txt(kindName(pk)+" · "+dt.toLocaleDateString("ru-RU",{day:"2-digit",month:"long"})+" · "+(pivot.start||"")+"–"+(pivot.end||"")) ]),
       isOfficeDay(pivot.date,pk)? elx("div",{style:"color:var(--office);font-size:12px;font-weight:600;margin-top:4px;display:flex;align-items:center;gap:5px"},[ico("office","ic"),txt("офис — обязательно")]):null
     ]));
 
-    // Выбор коллеги (только когда опорная смена — моя)
-    var targets = teamIds().filter(function(i){return i!==myId;});
+    // Выбор коллеги (только когда опорная смена — моя). Только реальные аккаунты —
+    // непривязанной роли (imp:) предложить обмен некому.
+    var targets = teamIds().filter(function(i){return i!==myId && i.slice(0,4)!=="imp:";});
     if(pivotMine){
       var selT=elx("select",{class:"se",id:"sh-target",onchange:function(){ sheet.targetId=this.value; sheet.otherShiftId=""; sheet.noSwap=false; render(); }});
       selT.append(elx("option",{value:"",text:"— выберите коллегу —"}));
@@ -1352,7 +1409,10 @@
     var toId, offerShiftId=null, wantShiftId=null;
     if(pivotMine){ toId=sheet.targetId; if(!toId){ toast("Выберите коллегу"); return; }
       offerShiftId=sheet.pivotId; wantShiftId=sheet.otherShiftId||null;
-    } else { toId=pivot.userId; wantShiftId=sheet.pivotId; offerShiftId=sheet.otherShiftId||null; }
+    } else { toId=ownerUid(sheet.pivotId); wantShiftId=sheet.pivotId; offerShiftId=sheet.otherShiftId||null; }
+    // Получатель должен быть реальным аккаунтом, иначе предложение никому не придёт.
+    if(!toId || toId.slice(0,4)==="imp:"){ toast("Этот сотрудник ещё не привязал свои смены — обмен невозможен"); return; }
+    if(toId===myId){ toast("Нельзя предложить обмен самому себе"); return; }
     writing=true;
     db.collection("swaps").add({ fromId:myId, toId:toId, offerShiftId:offerShiftId, wantShiftId:wantShiftId,
       status:"pending", createdAt:Date.now(), resolvedAt:null })
@@ -1446,9 +1506,14 @@
         .then(next).catch(next); })();
   }
 
-  function addShift(date,start,end){ if(!guard()) return; writing=true;
-    db.collection("schedule").add({userId:myId,date:date,start:start,end:end,createdAt:Date.now()})
-      .then(function(){ writing=false; addFor=null; render(); toast("Смена добавлена"); })
+  function addShift(date,start,end,forUid){ if(!guard()) return;
+    var uid=(amAdmin && forUid)? forUid : myId;
+    var rec={userId:uid,date:date,start:start,end:end,createdAt:Date.now()};
+    // имя для отображения, если смена назначена на импортированную роль (у неё нет профиля)
+    if(uid && uid.slice(0,4)==="imp:"){ importedSlots().forEach(function(it){ if(it.uid===uid && it.name) rec.name=it.name; }); }
+    writing=true;
+    db.collection("schedule").add(rec)
+      .then(function(){ writing=false; addFor=null; render(); toast(uid===myId?"Смена добавлена":"Смена добавлена сотруднику"); })
       .catch(function(e){ writing=false; render(); toast("Не удалось добавить"); }); }
 
   function accept(id){ if(!guard()) return; var s=swaps[id]; if(!s){ return; }
