@@ -646,7 +646,7 @@
 
   // ---------- profiles ----------
   var seq=0;
-  function render(){ var my=++seq; var ids=teamIds(); Object.keys(swaps).forEach(function(k){var s=swaps[k]; if(s.fromId)ids.push(s.fromId); if(s.toId)ids.push(s.toId);});
+  function render(){ autoCloseStale(); var my=++seq; var ids=teamIds(); Object.keys(swaps).forEach(function(k){var s=swaps[k]; if(s.fromId)ids.push(s.fromId); if(s.toId)ids.push(s.toId);});
     var uniq={}; ids=ids.filter(function(i){ if(!i||uniq[i])return false; uniq[i]=1; return true;});
     if(user&&ids.length){ user.profiles(ids).then(function(p){ if(my===seq) paint(p||{}); }); } else { paint({}); } }
   function nameFor(p,id){ var x=p[id]; if(x&&x.name) return x.name; return id===myId?"Вы":"Коллега"; }
@@ -725,8 +725,8 @@
     }
     var acts=elx("div",{class:"actions"});
     if(st==="off"){ acts.append(btn("Выйти на смену","primary",function(){setStatus("on",false);})); }
-    else if(st==="on"){ acts.append(btn("Уйти на обед","lunch",function(){setStatus("on",true);},"sun")); acts.append(btn("Завершить смену","ghost",function(){setStatus("off",false);})); }
-    else { acts.append(btn("Вернуться с обеда","on",function(){setStatus("on",false);})); acts.append(btn("Завершить смену","ghost",function(){setStatus("off",false);})); }
+    else if(st==="on"){ acts.append(btn("Уйти на обед","lunch",function(){setStatus("on",true);},"sun")); acts.append(btn("Завершить смену","ghost",function(){closeShift();})); }
+    else { acts.append(btn("Вернуться с обеда","on",function(){setStatus("on",false);})); acts.append(btn("Завершить смену","ghost",function(){closeShift();})); }
     box.append(acts);
 
     // привязка импортированных смен к своему аккаунту — только пока сам ничего не привязал
@@ -942,6 +942,43 @@
   function memberLog(uid){ return (sessions[uid]&&Array.isArray(sessions[uid].log))?sessions[uid].log.slice():[]; }
   function dtLocal(ms){ var d=new Date(ms); return d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate())+"T"+pad(d.getHours())+":"+pad(d.getMinutes()); }
 
+  // «Умный» расчёт длительности смены по графику (а не по сырому времени «до сейчас»):
+  // берём плановую смену на день начала и считаем её часы минус час обеда (смена 12 ч -> 11 ч).
+  // Если плановой смены нет — по умолчанию 11 ч (стандартная смена).
+  function plannedSecsFor(uid,ms){ var sh=shiftOnFor(uid, dateKey(new Date(ms)));
+    if(sh){ var h=shiftHours(sh); if(h>0) return Math.round(h*3600); }   // shiftHours = плановые часы минус обед
+    return 11*3600; }
+  function needsCloseReview(d){ if(!d||d.status==="off"||!d.shiftStart) return false;
+    return (Date.now()-d.shiftStart)/1000 > 14*3600; }
+  // Закрытие смены сотрудником: обычную — как есть; «зависшую» (>14 ч, забыли закрыть) —
+  // засчитываем по графику (умный расчёт), без ручного окна.
+  function closeShift(){ var d=roster[myId];
+    if(needsCloseReview(d)){ commitSmartClose(myId, d.shiftStart, plannedSecsFor(myId,d.shiftStart)); }
+    else setStatus("off",false); }
+  function commitSmartClose(uid,startMs,secs){
+    if(!rawDb){ setStatus("off",false); return; }
+    var now=Date.now(), gross=secs+3600, endMs=Math.min(now, startMs+gross*1000);
+    var entry={start:startMs,end:endMs,secs:secs};
+    var sRef=rawDb.collection("sessions").doc(uid), rRef=rawDb.collection("roster").doc(uid);
+    writing=true; render();
+    rawDb.runTransaction(function(t){ return t.get(sRef).then(function(ss){
+      var data=(ss&&ss.exists)?ss.data():{}; var log=Array.isArray(data.log)?data.log.slice():[];
+      var dup=log.some(function(e){ return e && e.start===startMs; });   // защита от двойной записи
+      if(!dup && secs>30) log.push(entry);
+      t.set(sRef,{log:log,updatedAt:now},{merge:true});
+      t.set(rRef,{status:"off",lunch:false,workStart:null,shiftStart:null,shiftSecs:0,todaySecs:0,dayKey:todayKey(),updatedAt:now});
+      return null;
+    }); }).then(function(){ writing=false; render(); toast("Смена завершена · зачтено "+fmtDur(secs)); })
+     .catch(function(e){ writing=false; render(); console.warn("smartClose",e); toast("Не удалось завершить смену"); });
+  }
+  // Авто-завершение: если смена идёт дольше 14 ч — сотрудник забыл её закрыть, закрываем сами (по графику).
+  var autoClosing=false;
+  function autoCloseStale(){ if(autoClosing||!myId||!rawDb) return; var d=roster[myId];
+    if(d && d.status && d.status!=="off" && d.shiftStart && (Date.now()-d.shiftStart)/1000 > 14*3600){
+      autoClosing=true; commitSmartClose(myId, d.shiftStart, plannedSecsFor(myId, d.shiftStart));
+      setTimeout(function(){ autoClosing=false; }, 5000);
+    } }
+
   function openSuper(uid){ if(!amAdmin){ toast("Только для старшего"); return; }
     sheet=null; dayModal=null; confirmModal=null; editModal=null; hoursModal=null; superForm=null;
     superModal=uid; document.getElementById("scrim").hidden=false; render(); }
@@ -988,7 +1025,9 @@
 
   function openSuperForm(uid,nm,mode,origStart){
     var now=Date.now(), startMs,endMs,secs;
-    if(mode==="close"){ var d=roster[uid]||{}; startMs=d.shiftStart||now; endMs=now; secs=Math.round(liveShift(d)); }
+    if(mode==="close"){ var d=roster[uid]||{}; startMs=d.shiftStart||now; endMs=now;
+      if((now-startMs)/1000 > 14*3600){ secs=plannedSecsFor(uid,startMs); endMs=Math.min(now, startMs+(secs+3600)*1000); }
+      else { secs=Math.round(liveShift(d)); } }
     else { var log=memberLog(uid), e=null; for(var i=0;i<log.length;i++){ if(log[i]&&log[i].start===origStart){ e=log[i]; break; } }
       if(!e){ toast("Смена не найдена"); return; } startMs=e.start; endMs=e.end||now; secs=Math.round(e.secs||0); }
     superForm={uid:uid,name:nm,mode:mode,origStart:(mode==="edit"?origStart:null),startMs:startMs,endMs:endMs,secs:secs};
@@ -998,6 +1037,8 @@
   function paintSuperForm(P){
     var host=document.getElementById("sheet"); clear(host); var sf=superForm;
     host.append(elx("h3",{text:(sf.mode==="close"?"Завершить смену":"Поправить часы")+": "+sf.name}));
+    if(sf.mode==="close"){ host.append(elx("div",{class:"note-info",style:"margin-bottom:12px"},[ico("info"),
+      txt("По умолчанию зачтено по графику. Если сотрудник реально работал дольше — укажите конец смены или впишите часы вручную.")])); }
     var f=elx("form",{class:"panel",style:"margin:0"});
     var inStart=elx("input",{class:"ti",type:"datetime-local",value:dtLocal(sf.startMs),step:"300"});
     var inEnd=elx("input",{class:"ti",type:"datetime-local",value:dtLocal(sf.endMs),step:"300"});
@@ -1020,7 +1061,7 @@
     host.append(f);
     if(sf.mode==="edit"){ host.append(btn("Удалить запись","danger block",function(){
       askConfirm("Удалить смену","Удалить эту запись из истории сотрудника?","Удалить",function(){ superCommit(sf,null); }); })); }
-    host.append(btn("Назад","ghost block",function(){ var uid=sf.uid; superForm=null; superModal=uid; render(); }));
+    host.append(btn("Назад","ghost block",function(){ superForm=null; superModal=sf.uid; render(); }));
   }
 
   function superCommit(sf,entry){ // entry=null => удалить запись (режим edit)
@@ -1038,7 +1079,7 @@
         if(sf.mode==="close") t.set(rRef,{status:"off",lunch:false,workStart:null,shiftStart:null,shiftSecs:0,todaySecs:0,dayKey:todayKey(),updatedAt:now});
         return null;
       });
-    }).then(function(){ writing=false; var uid=sf.uid; superForm=null; superModal=uid; render();
+    }).then(function(){ writing=false; superForm=null; superModal=sf.uid; render();
         toast(sf.mode==="close"?"Смена сотрудника завершена":(entry?"Часы обновлены":"Запись удалена")); })
      .catch(function(e){ writing=false; render(); console.warn("superCommit",e);
         toast(e&&e.code==="permission-denied"?"Нужны права старшего в базе — обновите правила Firestore":"Не удалось сохранить"); });
