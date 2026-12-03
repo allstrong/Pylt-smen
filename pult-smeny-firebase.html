@@ -314,6 +314,14 @@
   .sheet .pivot .nm{font-weight:600}
 
   /* История смен */
+  .exp-nav{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:12px}
+  .exp-nav .exp-month{font-weight:700;font-size:15px;min-width:160px;text-align:center;text-transform:capitalize}
+  .exp-nav .btn.sm{min-width:40px;padding:6px 10px;font-size:18px;line-height:1}
+  .exp-list{display:flex;flex-direction:column;gap:2px;margin-bottom:14px}
+  .exp-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 10px;border-radius:8px;font-size:14px}
+  .exp-row:nth-child(odd){background:var(--surface-2)}
+  .exp-row b{font-variant-numeric:tabular-nums;white-space:nowrap}
+  .exp-row.exp-total{border-top:1px solid var(--border);border-radius:0;margin-top:4px;padding-top:10px;font-weight:700}
   .slog{display:flex;flex-direction:column;gap:6px}
   .slog-item{display:flex;align-items:center;gap:12px;padding:11px 12px;border:1px solid var(--border);border-radius:11px;background:var(--surface)}
   .slog-item.live{border-color:var(--accent);background:var(--accent-soft)}
@@ -348,7 +356,7 @@
   try{ firebase.initializeApp(CONFIG); fs=firebase.firestore(); auth=firebase.auth(); ok=true; }
   catch(e){ console.error("Firebase init failed",e); window.__FB=null; return; }
 
-  var ADMINS=["dzmitry.guk@bbsoft.bet","alexander.ozerov@bbsoft.bet"];
+  var ADMINS=["dzmitry.guk@bbsoft.bet","alexander.ozerov@bbsoft.bet","artem.anifer@bbsoft.bet"];
   var DOMAIN="bbsoft.bet";
   var curUid=null, curAdmin=false, authReady=false, usersSubbed=false, renderHook=null, domainRejected=false;
   var usersCache={}; var authCbs=[];
@@ -494,6 +502,10 @@
   </div>
 
   <div class="pane" id="pane-hist" role="tabpanel" aria-labelledby="tab-hist" hidden>
+    <section class="card" id="exportCard" hidden aria-labelledby="hExp">
+      <div class="sec-h"><h2 id="hExp">Выгрузка табеля</h2></div>
+      <div class="sec-body" id="exportBox"></div>
+    </section>
     <section class="card" aria-labelledby="hLog">
       <div class="sec-h"><h2 id="hLog">История смен</h2><span class="count" id="histLogCount"></span></div>
       <div class="sec-body" id="histLogBody"></div>
@@ -521,6 +533,7 @@
   var editModal=null;   // sid редактируемой смены (только для старших)
   var superModal=null;  // uid участника — панель супервайзера (смены сотрудника)
   var superForm=null;   // {uid,name,mode:'close'|'edit',origStart,startMs,endMs,secs}
+  var expMonth=null;    // {y,m} — выбранный месяц для выгрузки табеля (старший)
   var amAdmin=false;    // текущий пользователь — старший смены
   var calFilter="";     // "" = вся команда, иначе userId
   var calView={y:new Date().getFullYear(), m:new Date().getMonth()}; // просматриваемый месяц календаря
@@ -787,6 +800,7 @@
   }
 
   function paintHistory(P){
+    paintExport(P);
     var body=document.getElementById("histLogBody"), cnt=document.getElementById("histLogCount"); clear(body); cnt.textContent="";
     if(!db){ body.append(skeleton(3)); return; }
     if(!myId){ body.append(empty("cal","История появится после входа в аккаунт.")); return; }
@@ -833,6 +847,70 @@
     body.append(box);
     body.append(elx("div",{class:"note-info",style:"margin-top:14px"},[ico("info"),
       txt("Смена попадает в историю после нажатия «Завершить смену». Начало — когда вы вышли на смену, конец — когда завершили; длительность не учитывает обед.")]));
+  }
+
+  // ---------- Выгрузка табеля за месяц (только старший) ----------
+  function monthSummary(P,y,m){
+    var map={};
+    Object.keys(sessions).forEach(function(uid){ if(uid.slice(0,4)==="imp:")return; var s=sessions[uid]; if(!s||!Array.isArray(s.log))return;
+      s.log.forEach(function(e){ if(!e||!e.start)return; var d=new Date(e.start); if(d.getFullYear()!==y||d.getMonth()!==m)return;
+        var p=map[uid]||(map[uid]={uid:uid,name:nameFor(P,uid),rows:[],secs:0,count:0});
+        p.rows.push(e); p.secs+=(e.secs||0); p.count++; });
+    });
+    var people=Object.keys(map).map(function(k){return map[k];}).sort(function(a,b){return String(a.name).localeCompare(String(b.name),"ru");});
+    var secs=0,count=0; people.forEach(function(p){ secs+=p.secs; count+=p.count; p.rows.sort(function(a,b){return a.start-b.start;}); });
+    return {people:people, secs:secs, count:count};
+  }
+
+  function paintExport(P){
+    var card=document.getElementById("exportCard"), box=document.getElementById("exportBox");
+    if(!card||!box) return;
+    if(!amAdmin || !db || !myId){ card.hidden=true; return; }
+    card.hidden=false; clear(box);
+    if(!expMonth){ var now=new Date(); expMonth={y:now.getFullYear(),m:now.getMonth()}; }
+    var nav=elx("div",{class:"exp-nav"});
+    nav.append(btn("‹","ghost sm",function(){ expMonth.m--; if(expMonth.m<0){expMonth.m=11;expMonth.y--;} render(); }));
+    nav.append(elx("div",{class:"exp-month",text:cap(monthName(expMonth.y,expMonth.m))}));
+    nav.append(btn("›","ghost sm",function(){ expMonth.m++; if(expMonth.m>11){expMonth.m=0;expMonth.y++;} render(); }));
+    box.append(nav);
+    if(!ready.sessions){ box.append(skeleton(2)); return; }
+    var sum=monthSummary(P,expMonth.y,expMonth.m);
+    if(!sum.people.length){ box.append(elx("div",{class:"note-info"},[ico("info"),txt("За этот месяц нет завершённых смен.")])); return; }
+    var ul=elx("div",{class:"exp-list"});
+    sum.people.forEach(function(p){ ul.append(elx("div",{class:"exp-row"},[ elx("span",{text:p.name+" · "+p.count+" "+plural(p.count,"смена","смены","смен")}), elx("b",{text:fmtDur(p.secs)}) ])); });
+    ul.append(elx("div",{class:"exp-row exp-total"},[ elx("span",{text:"Всего"}), elx("b",{text:fmtDur(sum.secs)}) ]));
+    box.append(ul);
+    box.append(elx("div",{class:"actions"},[ btn("Скачать CSV (вся команда)","primary",function(){ exportMonthCSV(P,expMonth.y,expMonth.m); }) ]));
+  }
+
+  function csvCell(v){ v=String(v==null?"":v); return /[";\n\r]/.test(v)? '"'+v.replace(/"/g,'""')+'"' : v; }
+  function hoursStr(secs){ return (Math.round((secs||0)/36)/100).toFixed(2).replace(".",","); } // часы, 2 знака, запятая
+  function downloadBlob(name,text,mime){
+    try{ var blob=new Blob(["﻿"+text],{type:(mime||"text/csv")+";charset=utf-8;"}); var url=URL.createObjectURL(blob);
+      var a=document.createElement("a"); a.href=url; a.download=name; document.body.appendChild(a); a.click();
+      setTimeout(function(){ try{document.body.removeChild(a);}catch(e){} URL.revokeObjectURL(url); },800);
+    }catch(e){ console.warn("download",e); toast("Не удалось сформировать файл"); }
+  }
+  function exportMonthCSV(P,y,m){
+    var sum=monthSummary(P,y,m); if(!sum.people.length){ toast("За этот месяц нет смен"); return; }
+    var SEP=";", L=[];
+    L.push(csvCell("Табель смен")+SEP+csvCell(cap(monthName(y,m))));
+    L.push("");
+    L.push(["Сотрудник","Дата","Начало","Конец","Часы"].map(csvCell).join(SEP));
+    sum.people.forEach(function(p){ p.rows.forEach(function(e){
+      var d=new Date(e.start);
+      var date=pad(d.getDate())+"."+pad(d.getMonth()+1)+"."+d.getFullYear();
+      var st=pad(d.getHours())+":"+pad(d.getMinutes());
+      var en=e.end? (pad(new Date(e.end).getHours())+":"+pad(new Date(e.end).getMinutes())) : "";
+      L.push([p.name,date,st,en,hoursStr(e.secs)].map(csvCell).join(SEP));
+    }); });
+    L.push("");
+    L.push(csvCell("Итого за месяц"));
+    L.push(["Сотрудник","Смен","Часов"].map(csvCell).join(SEP));
+    sum.people.forEach(function(p){ L.push([p.name,String(p.count),hoursStr(p.secs)].map(csvCell).join(SEP)); });
+    L.push(["ВСЕГО",String(sum.count),hoursStr(sum.secs)].map(csvCell).join(SEP));
+    downloadBlob("Табель_"+y+"-"+pad(m+1)+".csv", L.join("\r\n"), "text/csv");
+    toast("Файл сформирован");
   }
 
   function paintTeam(P){
