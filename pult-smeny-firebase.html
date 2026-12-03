@@ -314,6 +314,10 @@
   .sheet .pivot .nm{font-weight:600}
 
   /* История смен */
+  .hm-row{display:flex;gap:10px}
+  .hm-cell{flex:1;position:relative;display:flex;align-items:center}
+  .hm-cell .ti{padding-right:44px;width:100%}
+  .hm-cell .hm-unit{position:absolute;right:12px;color:var(--fg-muted);font-size:13px;pointer-events:none}
   .exp-nav{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:12px}
   .exp-nav .exp-month{font-weight:700;font-size:15px;min-width:160px;text-align:center;text-transform:capitalize}
   .exp-nav .btn.sm{min-width:40px;padding:6px 10px;font-size:18px;line-height:1}
@@ -1039,23 +1043,33 @@
     host.append(elx("h3",{text:(sf.mode==="close"?"Завершить смену":"Поправить часы")+": "+sf.name}));
     if(sf.mode==="close"){ host.append(elx("div",{class:"note-info",style:"margin-bottom:12px"},[ico("info"),
       txt("По умолчанию зачтено по графику. Если сотрудник реально работал дольше — укажите конец смены или впишите часы вручную.")])); }
-    var f=elx("form",{class:"panel",style:"margin:0"});
+    var f=elx("form",{class:"panel",style:"margin:0"}); f.noValidate=true;
     var inStart=elx("input",{class:"ti",type:"datetime-local",value:dtLocal(sf.startMs),step:"300"});
     var inEnd=elx("input",{class:"ti",type:"datetime-local",value:dtLocal(sf.endMs),step:"300"});
-    var inHours=elx("input",{class:"ti",type:"number",min:"0",max:"24",step:"0.25",value:(sf.secs/3600).toFixed(2)});
+    var h0=Math.floor((sf.secs||0)/3600), m0=Math.round(((sf.secs||0)%3600)/60); if(m0>=60){ h0++; m0-=60; }
+    var inH=elx("input",{class:"ti",type:"number",inputmode:"numeric",min:"0",step:"1",value:String(h0),style:"text-align:center"});
+    var inM=elx("input",{class:"ti",type:"number",inputmode:"numeric",min:"0",step:"1",value:String(m0),style:"text-align:center"});
     function recalc(){ var a=new Date(inStart.value).getTime(), b=new Date(inEnd.value).getTime();
-      if(!isNaN(a)&&!isNaN(b)&&b>a) inHours.value=((b-a)/3600000).toFixed(2); }
+      if(!isNaN(a)&&!isNaN(b)&&b>a){ var mins=Math.round((b-a)/60000); inH.value=String(Math.floor(mins/60)); inM.value=String(mins%60); } }
     inStart.addEventListener("change",recalc); inEnd.addEventListener("change",recalc);
     f.append(elx("div",{},[ elx("label",{class:"fl",text:"Начало смены"}), inStart ]));
     f.append(elx("div",{style:"margin-top:10px"},[ elx("label",{class:"fl",text:"Конец смены"}), inEnd ]));
-    f.append(elx("div",{style:"margin-top:10px"},[ elx("label",{class:"fl",text:"Засчитать часов (без обеда)"}), inHours ]));
-    f.append(elx("div",{class:"note-info",style:"margin-top:12px"},[ico("info"),txt("Часы пересчитываются из начала и конца. Если был обед — уменьшите значение вручную.")]));
+    f.append(elx("div",{style:"margin-top:10px"},[ elx("label",{class:"fl",text:"Засчитать (без обеда)"}),
+      elx("div",{class:"hm-row"},[
+        elx("div",{class:"hm-cell"},[ inH, elx("span",{class:"hm-unit",text:"ч"}) ]),
+        elx("div",{class:"hm-cell"},[ inM, elx("span",{class:"hm-unit",text:"мин"}) ])
+      ]) ]));
+    f.append(elx("div",{class:"note-info",style:"margin-top:12px"},[ico("info"),txt("Отдельно часы и минуты. Пересчитываются из начала и конца; если был обед — уменьшите вручную.")]));
     f.addEventListener("submit",function(e){ e.preventDefault();
-      var a=new Date(inStart.value).getTime(), b=new Date(inEnd.value).getTime(), h=parseFloat(String(inHours.value).replace(",","."));
+      var a=new Date(inStart.value).getTime(), b=new Date(inEnd.value).getTime();
       if(isNaN(a)||isNaN(b)){ toast("Укажите начало и конец"); return; }
       if(b<=a){ toast("Конец должен быть позже начала"); return; }
-      if(isNaN(h)||h<0) h=(b-a)/3600000;
-      superCommit(sf,{start:a,end:b,secs:Math.round(h*3600)});
+      var hh=parseInt(inH.value,10); if(isNaN(hh)||hh<0) hh=0;
+      var mm=parseInt(inM.value,10); if(isNaN(mm)||mm<0) mm=0;
+      hh+=Math.floor(mm/60); mm=mm%60;                 // нормализуем, если ввели >59 минут
+      var secs=hh*3600+mm*60;
+      if(secs<=0){ secs=Math.round((b-a)/1000); }
+      superCommit(sf,{start:a,end:b,secs:secs});
     });
     f.append(btn("Сохранить","primary block",null)); var sub=f.querySelector(".btn.primary"); if(sub) sub.type="submit";
     host.append(f);
